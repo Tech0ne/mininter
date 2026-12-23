@@ -59,11 +59,14 @@ pub enum Op {
     GetSelf,     // push current self value
     ResolveCall, // if top of stack is callable, call it with 0 args
     Module, // [u8: constant index of compiled module Function, u8: constant index of module name]
+    GetUpvalue, // [u8: upvalue index]
+    SetUpvalue, // [u8: upvalue index]
+    Closure, // [u8: constant index of Function, u8: upvalue count, then pairs of (is_local u8, index u8)]
 }
 
 impl Op {
     pub fn from_byte(b: u8) -> Option<Op> {
-        if b <= Op::Module as u8 {
+        if b <= Op::Closure as u8 {
             Some(unsafe { std::mem::transmute(b) })
         } else {
             None

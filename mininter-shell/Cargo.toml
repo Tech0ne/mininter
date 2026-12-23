@@ -1,6 +1,6 @@
 [package]
 name = "mininter-shell"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 description = "A standalone MiniScript runner/compiler/repl using MinInter"
 license = "MIT"
@@ -9,6 +9,6 @@ repository = "https://github.com/Tech0ne/mininter"
 authors = ["Tech0ne"]
 
 [dependencies]
-mininter = "0.1.0"
+mininter = "0.2.0"
 clap = { version = "4.6.7", features = ["derive"] }
 rustyline = "19.0.0"

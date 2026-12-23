@@ -3,11 +3,11 @@ use rand::rngs::StdRng;
 
 use crate::compiler::Op;
 use crate::error::RuntimeError;
+use crate::runtime::RwLockExt;
 use crate::runtime::intrinsics;
 use crate::runtime::value::*;
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::{Arc, RwLock};
 
 /// Registration info returned by the `#[api]` proc macro.
 pub struct ApiFunction {
@@ -16,10 +16,12 @@ pub struct ApiFunction {
 }
 
 struct CallFrame {
-    function: Rc<Function>,
+    function: Arc<Function>,
     ip: usize,
     stack_offset: usize,
     is_method: bool,
+    /// Captured upvalues for closures. Empty for non-closures.
+    upvalues: Vec<Value>,
 }
 
 pub struct Vm {
@@ -29,18 +31,22 @@ pub struct Vm {
     /// Stack of `self` values for method calls.
     self_stack: Vec<Value>,
     /// Prototype maps for built-in types. Shared with globals["string"] etc.
-    pub string_proto: Rc<RefCell<HashMap<String, Value>>>,
-    pub list_proto: Rc<RefCell<HashMap<String, Value>>>,
-    pub map_proto: Rc<RefCell<HashMap<String, Value>>>,
+    pub string_proto: Arc<RwLock<HashMap<String, Value>>>,
+    pub list_proto: Arc<RwLock<HashMap<String, Value>>>,
+    pub map_proto: Arc<RwLock<HashMap<String, Value>>>,
+    /// Custom prototypes registered from Rust. Name → prototype map.
+    /// These are checked during `get_field` on maps whose `__isa` chain
+    /// includes one of these prototypes.
+    custom_protos: HashMap<String, Arc<RwLock<HashMap<String, Value>>>>,
     #[cfg(feature = "rand")]
-    rng: Rc<RefCell<rand::rngs::StdRng>>,
+    rng: Arc<RwLock<rand::rngs::StdRng>>,
 }
 
 impl Vm {
     pub fn new() -> Self {
-        let string_proto = Rc::new(RefCell::new(intrinsics::make_string_proto()));
-        let list_proto = Rc::new(RefCell::new(intrinsics::make_list_proto()));
-        let map_proto = Rc::new(RefCell::new(intrinsics::make_map_proto()));
+        let string_proto = Arc::new(RwLock::new(intrinsics::make_string_proto()));
+        let list_proto = Arc::new(RwLock::new(intrinsics::make_list_proto()));
+        let map_proto = Arc::new(RwLock::new(intrinsics::make_map_proto()));
 
         let mut globals = HashMap::new();
         globals.insert("string".to_string(), Value::Map(string_proto.clone()));
@@ -55,28 +61,29 @@ impl Vm {
             string_proto,
             list_proto,
             map_proto,
+            custom_protos: HashMap::new(),
             #[cfg(feature = "rand")]
-            rng: Rc::new(RefCell::new(rand::make_rng())),
+            rng: Arc::new(RwLock::new(rand::make_rng())),
         }
     }
 
     #[cfg(feature = "rand")]
-    pub fn rng(&mut self) -> Rc<RefCell<StdRng>> {
-        Rc::clone(&self.rng)
+    pub fn rng(&mut self) -> Arc<RwLock<StdRng>> {
+        Arc::clone(&self.rng)
     }
 
     /// Register a native function by name.
     pub fn register_native(
         &mut self,
         name: &str,
-        func: impl Fn(&[Value]) -> Result<Value, RuntimeError> + 'static,
+        func: impl Fn(&[Value]) -> Result<Value, RuntimeError> + Send + Sync + 'static,
         max_args: usize,
     ) {
         self.globals.insert(
             name.to_string(),
-            Value::NativeFunction(Rc::new(NativeFunction {
+            Value::NativeFunction(Arc::new(NativeFunction {
                 name: name.to_string(),
-                func: Rc::new(func),
+                func: Arc::new(func),
                 max_args,
             })),
         );
@@ -88,25 +95,129 @@ impl Vm {
         let func = api.func;
         self.globals.insert(
             name.clone(),
-            Value::NativeFunction(Rc::new(NativeFunction {
+            Value::NativeFunction(Arc::new(NativeFunction {
                 name,
-                func: Rc::new(move |args| func(args)),
+                func: Arc::new(move |args| func(args)),
                 max_args: usize::MAX,
             })),
         );
     }
 
+    /// Register a custom prototype by name. The prototype map is also
+    /// inserted as a global so scripts can use it with `new` and `isa`.
+    ///
+    /// ```ignore
+    /// let proto = vm.register_prototype("Vector");
+    /// vm.register_proto_method("Vector", "magnitude", |args| {
+    ///     // args[0] = self (the Vector instance)
+    ///     let map = match &args[0] { Value::Map(m) => m.clone(), _ => unreachable!() };
+    ///     let map = map.r();
+    ///     let x = map.get("x").and_then(|v| v.as_number().ok()).unwrap_or(0.0);
+    ///     let y = map.get("y").and_then(|v| v.as_number().ok()).unwrap_or(0.0);
+    ///     Ok(Value::Number((x*x + y*y).sqrt()))
+    /// }, 0);
+    /// ```
+    pub fn register_prototype(&mut self, name: &str) -> Arc<RwLock<HashMap<String, Value>>> {
+        let proto = Arc::new(RwLock::new(HashMap::new()));
+        self.custom_protos.insert(name.to_string(), proto.clone());
+        self.globals
+            .insert(name.to_string(), Value::Map(proto.clone()));
+        proto
+    }
+
+    /// Add a method to a previously registered prototype.
+    /// `max_args` is the count of explicit args (excluding self).
+    pub fn register_proto_method(
+        &mut self,
+        proto_name: &str,
+        method_name: &str,
+        func: impl Fn(&[Value]) -> Result<Value, RuntimeError> + Send + Sync + 'static,
+        max_args: usize,
+    ) {
+        if let Some(proto) = self.custom_protos.get(proto_name) {
+            proto.w().insert(
+                method_name.to_string(),
+                Value::NativeFunction(Arc::new(NativeFunction {
+                    name: method_name.to_string(),
+                    func: Arc::new(func),
+                    max_args: max_args + 1, // +1 for self
+                })),
+            );
+        }
+    }
+
+    /// Get a reference to a global value.
+    pub fn get_global(&self, name: &str) -> Option<Value> {
+        self.globals.get(name).cloned()
+    }
+
+    pub fn get_globals(&self) -> &HashMap<String, Value> {
+        &self.globals
+    }
+
+    /// Set a global value.
+    pub fn set_global(&mut self, name: &str, value: Value) {
+        self.globals.insert(name.to_string(), value);
+    }
+
     /// Run a compiled top-level function.
     pub fn run(&mut self, function: Function) -> Result<Value, RuntimeError> {
-        let func = Rc::new(function);
+        let func = Arc::new(function);
         self.stack.push(Value::Null); // slot 0 sentinel
         self.frames.push(CallFrame {
             function: func,
             ip: 0,
             stack_offset: 0,
             is_method: false,
+            upvalues: Vec::new(),
         });
         self.execute()
+    }
+
+    /// Call a MiniScript value (Function, Closure, NativeFunction) from Rust.
+    /// Returns the result of the call.
+    pub fn call(&mut self, callee: &Value, args: &[Value]) -> Result<Value, RuntimeError> {
+        // Native functions don't push a call frame, so handle them directly
+        match callee {
+            Value::NativeFunction(native) => {
+                if args.len() > native.max_args {
+                    return Err(RuntimeError::WrongArgCount {
+                        expected: native.max_args,
+                        got: args.len(),
+                    });
+                }
+                (native.func)(args)
+            }
+            Value::BoundMethod { func, self_val } => {
+                if let Value::NativeFunction(native) = func.as_ref() {
+                    let mut method_args = vec![self_val.as_ref().clone()];
+                    method_args.extend_from_slice(args);
+                    if method_args.len() > native.max_args {
+                        return Err(RuntimeError::WrongArgCount {
+                            expected: native.max_args - 1,
+                            got: args.len(),
+                        });
+                    }
+                    return (native.func)(&method_args);
+                }
+                // Non-native bound method: go through the VM
+                self.push(callee.clone());
+                for arg in args {
+                    self.push(arg.clone());
+                }
+                self.call_value(args.len())?;
+                self.execute()
+            }
+            _ => {
+                // Function / Closure: push and run through VM
+                self.push(callee.clone());
+                for arg in args {
+                    self.push(arg.clone());
+                }
+                self.call_value(args.len())?;
+                self.execute()
+            }
+        }
     }
 
     // ── Main dispatch loop ───────────────────────────────────────
@@ -157,6 +268,47 @@ impl Vm {
                     let offset = self.current_frame().stack_offset;
                     let val = self.peek(0)?.clone();
                     self.stack[offset + slot] = val;
+                }
+
+                Op::GetUpvalue => {
+                    let idx = self.read_byte() as usize;
+                    let val = self.current_frame().upvalues[idx].clone();
+                    self.push(val);
+                }
+                Op::SetUpvalue => {
+                    let idx = self.read_byte() as usize;
+                    let val = self.peek(0)?.clone();
+                    self.current_frame_mut().upvalues[idx] = val;
+                }
+                Op::Closure => {
+                    let fn_idx = self.read_byte() as usize;
+                    let uv_count = self.read_byte() as usize;
+                    let func = match self.current_constant(fn_idx) {
+                        Value::Function(f) => f.clone(),
+                        _ => {
+                            return Err(RuntimeError::Custom(
+                                "Closure operand is not a function".into(),
+                            ));
+                        }
+                    };
+                    let mut upvalues = Vec::with_capacity(uv_count);
+                    for _ in 0..uv_count {
+                        let is_local = self.read_byte() != 0;
+                        let index = self.read_byte() as usize;
+                        let val = if is_local {
+                            // Capture from enclosing function's locals (on the stack)
+                            let offset = self.current_frame().stack_offset;
+                            self.stack[offset + index].clone()
+                        } else {
+                            // Capture from enclosing function's upvalues
+                            self.current_frame().upvalues[index].clone()
+                        };
+                        upvalues.push(val);
+                    }
+                    self.push(Value::Closure(Arc::new(Closure {
+                        function: func,
+                        upvalues,
+                    })));
                 }
 
                 // Arithmetic
@@ -243,7 +395,7 @@ impl Vm {
                     let count = self.read_byte() as usize;
                     let start = self.stack.len() - count;
                     let items: Vec<Value> = self.stack.drain(start..).collect();
-                    self.push(Value::List(Rc::new(RefCell::new(items))));
+                    self.push(Value::List(Arc::new(RwLock::new(items))));
                 }
                 Op::NewMap => {
                     let pair_count = self.read_byte() as usize;
@@ -255,7 +407,7 @@ impl Vm {
                         let val = chunk[1].clone();
                         map.insert(key, val);
                     }
-                    self.push(Value::Map(Rc::new(RefCell::new(map))));
+                    self.push(Value::Map(Arc::new(RwLock::new(map))));
                 }
                 Op::GetIndex => {
                     let index = self.pop()?;
@@ -284,7 +436,7 @@ impl Vm {
                     let value = self.pop()?;
                     match &object {
                         Value::Map(map) => {
-                            map.borrow_mut().insert(field, value);
+                            map.w().insert(field, value);
                         }
                         _ => {
                             return Err(RuntimeError::TypeError {
@@ -306,7 +458,7 @@ impl Vm {
                         Value::Map(_) => {
                             let mut new_map = HashMap::new();
                             new_map.insert("__isa".to_string(), parent);
-                            self.push(Value::Map(Rc::new(RefCell::new(new_map))));
+                            self.push(Value::Map(Arc::new(RwLock::new(new_map))));
                         }
                         _ => {
                             return Err(RuntimeError::TypeError {
@@ -364,7 +516,7 @@ impl Vm {
 
                     // Bind module
                     self.globals
-                        .insert(mod_name, Value::Map(Rc::new(RefCell::new(module_map))));
+                        .insert(mod_name, Value::Map(Arc::new(RwLock::new(module_map))));
                 }
             }
         }
@@ -375,14 +527,14 @@ impl Vm {
     fn get_field(&self, object: &Value, field: &str) -> Result<Value, RuntimeError> {
         match object {
             Value::String(_) => {
-                let proto = self.string_proto.borrow();
+                let proto = self.string_proto.r();
                 if let Some(val) = proto.get(field) {
                     return Ok(self.maybe_bind(val, object));
                 }
                 Err(RuntimeError::UndefinedField(field.into()))
             }
             Value::List(_) => {
-                let proto = self.list_proto.borrow();
+                let proto = self.list_proto.r();
                 if let Some(val) = proto.get(field) {
                     return Ok(self.maybe_bind(val, object));
                 }
@@ -390,15 +542,15 @@ impl Vm {
             }
             Value::Map(map) => {
                 // 1. Check the map itself
-                if let Some(val) = map.borrow().get(field).cloned() {
+                if let Some(val) = map.r().get(field).cloned() {
                     return Ok(self.maybe_bind(&val, object));
                 }
                 // 2. Walk __isa chain
-                if let Some(val) = intrinsics::isa_chain_lookup_skip_self(&map.borrow(), field) {
+                if let Some(val) = intrinsics::isa_chain_lookup_skip_self(&map.r(), field) {
                     return Ok(self.maybe_bind(&val, object));
                 }
                 // 3. Fall back to map prototype
-                let proto = self.map_proto.borrow();
+                let proto = self.map_proto.r();
                 if let Some(val) = proto.get(field) {
                     return Ok(self.maybe_bind(val, object));
                 }
@@ -446,6 +598,22 @@ impl Vm {
                     ip: 0,
                     stack_offset: callee_idx,
                     is_method: false,
+                    upvalues: Vec::new(),
+                });
+                Ok(())
+            }
+            Value::Closure(closure) => {
+                let func = closure.function.clone();
+                self.check_arity(&func, arg_count)?;
+                for i in arg_count..func.max_arity {
+                    self.push(func.defaults[i - func.arity].clone());
+                }
+                self.frames.push(CallFrame {
+                    function: func,
+                    ip: 0,
+                    stack_offset: callee_idx,
+                    is_method: false,
+                    upvalues: closure.upvalues.clone(),
                 });
                 Ok(())
             }
@@ -497,7 +665,6 @@ impl Vm {
             }
             Value::Function(user_func) => {
                 self.check_arity(&user_func, arg_count)?;
-                // Fill defaults
                 for i in arg_count..user_func.max_arity {
                     self.push(user_func.defaults[i - user_func.arity].clone());
                 }
@@ -508,6 +675,24 @@ impl Vm {
                     ip: 0,
                     stack_offset: callee_idx,
                     is_method: true,
+                    upvalues: Vec::new(),
+                });
+                Ok(())
+            }
+            Value::Closure(closure) => {
+                let user_func = closure.function.clone();
+                self.check_arity(&user_func, arg_count)?;
+                for i in arg_count..user_func.max_arity {
+                    self.push(user_func.defaults[i - user_func.arity].clone());
+                }
+                self.self_stack.push(self_val);
+                self.stack[callee_idx] = Value::Closure(closure.clone());
+                self.frames.push(CallFrame {
+                    function: user_func,
+                    ip: 0,
+                    stack_offset: callee_idx,
+                    is_method: true,
+                    upvalues: closure.upvalues.clone(),
                 });
                 Ok(())
             }
@@ -552,6 +737,24 @@ impl Vm {
                     ip: 0,
                     stack_offset: obj_idx,
                     is_method: true,
+                    upvalues: Vec::new(),
+                });
+                Ok(())
+            }
+            Value::Closure(closure) => {
+                let user_func = closure.function.clone();
+                self.check_arity(&user_func, arg_count)?;
+                for i in arg_count..user_func.max_arity {
+                    self.push(user_func.defaults[i - user_func.arity].clone());
+                }
+                self.self_stack.push(object);
+                self.stack[obj_idx] = Value::Closure(closure.clone());
+                self.frames.push(CallFrame {
+                    function: user_func,
+                    ip: 0,
+                    stack_offset: obj_idx,
+                    is_method: true,
+                    upvalues: closure.upvalues.clone(),
                 });
                 Ok(())
             }
@@ -564,24 +767,24 @@ impl Vm {
         match object {
             Value::String(_) => self
                 .string_proto
-                .borrow()
+                .r()
                 .get(name)
                 .cloned()
                 .ok_or_else(|| RuntimeError::UndefinedField(name.into())),
             Value::List(_) => self
                 .list_proto
-                .borrow()
+                .r()
                 .get(name)
                 .cloned()
                 .ok_or_else(|| RuntimeError::UndefinedField(name.into())),
             Value::Map(map) => {
                 // Check map itself + __isa chain
-                if let Some(val) = intrinsics::isa_chain_lookup(&map.borrow(), name) {
+                if let Some(val) = intrinsics::isa_chain_lookup(&map.r(), name) {
                     return Ok(val);
                 }
                 // Fall back to map proto
                 self.map_proto
-                    .borrow()
+                    .r()
                     .get(name)
                     .cloned()
                     .ok_or_else(|| RuntimeError::UndefinedField(name.into()))
@@ -611,17 +814,17 @@ impl Vm {
         let a = self.pop()?;
         let result = match (&a, &b) {
             (Value::Number(x), Value::Number(y)) => Value::Number(x + y),
-            (Value::String(x), Value::String(y)) => Value::String(Rc::new(format!("{x}{y}"))),
+            (Value::String(x), Value::String(y)) => Value::String(Arc::new(format!("{x}{y}"))),
             (Value::String(x), _) => {
-                Value::String(Rc::new(format!("{x}{}", b.to_display_string())))
+                Value::String(Arc::new(format!("{x}{}", b.to_display_string())))
             }
             (_, Value::String(y)) => {
-                Value::String(Rc::new(format!("{}{y}", a.to_display_string())))
+                Value::String(Arc::new(format!("{}{y}", a.to_display_string())))
             }
             (Value::List(x), Value::List(y)) => {
-                let mut v = x.borrow().clone();
-                v.extend(y.borrow().iter().cloned());
-                Value::List(Rc::new(RefCell::new(v)))
+                let mut v = x.r().clone();
+                v.extend(y.r().iter().cloned());
+                Value::List(Arc::new(RwLock::new(v)))
             }
             _ => {
                 return Err(RuntimeError::TypeError {
@@ -642,9 +845,9 @@ impl Vm {
             (Value::String(x), Value::String(y)) => {
                 let s = x.as_ref();
                 if s.ends_with(y.as_ref()) {
-                    Value::String(Rc::new(s[..s.len() - y.len()].to_string()))
+                    Value::String(Arc::new(s[..s.len() - y.len()].to_string()))
                 } else {
-                    Value::String(Rc::new(s.to_string()))
+                    Value::String(Arc::new(s.to_string()))
                 }
             }
             _ => {
@@ -665,7 +868,7 @@ impl Vm {
             (Value::Number(x), Value::Number(y)) => Value::Number(x * y),
             (Value::String(s), Value::Number(n)) | (Value::Number(n), Value::String(s)) => {
                 let count = (*n as usize).max(0);
-                Value::String(Rc::new(s.as_ref().repeat(count)))
+                Value::String(Arc::new(s.as_ref().repeat(count)))
             }
             _ => {
                 return Err(RuntimeError::TypeError {
@@ -731,7 +934,7 @@ impl Vm {
         match object {
             Value::List(items) => {
                 let i = index.as_number()? as i64;
-                let items = items.borrow();
+                let items = items.r();
                 let len = items.len() as i64;
                 let idx = if i < 0 { len + i } else { i };
                 if idx < 0 || idx >= len {
@@ -753,11 +956,11 @@ impl Vm {
                     });
                 }
                 let ch = s.chars().nth(idx as usize).unwrap_or('\0');
-                Ok(Value::String(Rc::new(ch.to_string())))
+                Ok(Value::String(Arc::new(ch.to_string())))
             }
             Value::Map(map) => {
                 let key = index.to_display_string();
-                map.borrow()
+                map.r()
                     .get(&key)
                     .cloned()
                     .ok_or_else(|| RuntimeError::UndefinedField(key))
@@ -773,7 +976,7 @@ impl Vm {
         match object {
             Value::List(items) => {
                 let i = index.as_number()? as i64;
-                let mut items = items.borrow_mut();
+                let mut items = items.w();
                 let len = items.len() as i64;
                 let idx = if i < 0 { len + i } else { i };
                 if idx < 0 || idx >= len {
@@ -787,7 +990,7 @@ impl Vm {
             }
             Value::Map(map) => {
                 let key = index.to_display_string();
-                map.borrow_mut().insert(key, value.clone());
+                map.w().insert(key, value.clone());
                 Ok(())
             }
             _ => Err(RuntimeError::TypeError {
@@ -802,13 +1005,13 @@ impl Vm {
     fn check_isa(&self, child: &Value, parent: &Value) -> bool {
         match (child, parent) {
             // isa against prototype maps: `"hello" isa string`
-            (Value::String(_), Value::Map(m)) if Rc::ptr_eq(m, &self.string_proto) => true,
-            (Value::List(_), Value::Map(m)) if Rc::ptr_eq(m, &self.list_proto) => true,
-            (Value::Map(_), Value::Map(m)) if Rc::ptr_eq(m, &self.map_proto) => true,
+            (Value::String(_), Value::Map(m)) if Arc::ptr_eq(m, &self.string_proto) => true,
+            (Value::List(_), Value::Map(m)) if Arc::ptr_eq(m, &self.list_proto) => true,
+            (Value::Map(_), Value::Map(m)) if Arc::ptr_eq(m, &self.map_proto) => true,
             (Value::Map(child_map), Value::Map(_)) => {
-                let child_map = child_map.borrow();
+                let child_map = child_map.r();
                 if let Some(Value::Map(isa)) = child_map.get("__isa") {
-                    if Rc::ptr_eq(
+                    if Arc::ptr_eq(
                         isa,
                         match parent {
                             Value::Map(m) => m,

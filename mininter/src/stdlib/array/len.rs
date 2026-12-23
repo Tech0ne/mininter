@@ -1,4 +1,4 @@
-use crate::{RuntimeError, Value};
+use crate::{RuntimeError, Value, runtime::RwLockExt};
 
 pub fn len(args: &[Value]) -> Result<Value, RuntimeError> {
     let val = match args.first() {
@@ -10,8 +10,8 @@ pub fn len(args: &[Value]) -> Result<Value, RuntimeError> {
 
     let n = match val {
         Value::String(s) => s.len(),
-        Value::List(items) => items.borrow().len(),
-        Value::Map(map) => map.borrow().len(),
+        Value::List(items) => items.r().len(),
+        Value::Map(map) => map.r().len(),
         _ => {
             return Ok(Value::Null);
         }

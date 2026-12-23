@@ -1,9 +1,9 @@
 use crate::compiler::Chunk;
 use crate::error::RuntimeError;
-use std::cell::RefCell;
+use crate::runtime::RwLockExt;
 use std::collections::HashMap;
 use std::fmt;
-use std::rc::Rc;
+use std::sync::{Arc, RwLock};
 
 /// A compiled function.
 #[derive(Debug, Clone)]
@@ -13,13 +13,21 @@ pub struct Function {
     pub max_arity: usize,     // total params (including optional)
     pub defaults: Vec<Value>, // defaults for optional params
     pub chunk: Chunk,
+    pub upvalue_count: usize, // number of captured upvalues
+}
+
+/// A closure: a function together with its captured upvalues.
+#[derive(Debug, Clone)]
+pub struct Closure {
+    pub function: Arc<Function>,
+    pub upvalues: Vec<Value>,
 }
 
 /// A native (Rust) function callable from scripts.
 #[derive(Clone)]
 pub struct NativeFunction {
     pub name: String,
-    pub func: Rc<dyn Fn(&[Value]) -> Result<Value, RuntimeError>>,
+    pub func: Arc<dyn Fn(&[Value]) -> Result<Value, RuntimeError> + Send + Sync>,
     pub max_args: usize,
 }
 
@@ -35,11 +43,12 @@ pub enum Value {
     Null,
     Number(f64),
     Bool(bool),
-    String(Rc<String>),
-    List(Rc<RefCell<Vec<Value>>>),
-    Map(Rc<RefCell<HashMap<String, Value>>>),
-    Function(Rc<Function>),
-    NativeFunction(Rc<NativeFunction>),
+    String(Arc<String>),
+    List(Arc<RwLock<Vec<Value>>>),
+    Map(Arc<RwLock<HashMap<String, Value>>>),
+    Function(Arc<Function>),
+    Closure(Arc<Closure>),
+    NativeFunction(Arc<NativeFunction>),
     /// A method bound to its receiver — created by dot-access on prototypes.
     /// Calling it invokes `func` with `self_val` prepended to args.
     BoundMethod {
@@ -57,7 +66,7 @@ impl Value {
             Value::String(_) => "string",
             Value::List(_) => "list",
             Value::Map(_) => "map",
-            Value::Function(_) | Value::NativeFunction(_) => "function",
+            Value::Function(_) | Value::Closure(_) | Value::NativeFunction(_) => "function",
             Value::BoundMethod { .. } => "function",
         }
     }
@@ -76,7 +85,10 @@ impl Value {
     pub fn is_callable(&self) -> bool {
         matches!(
             self,
-            Value::Function(_) | Value::NativeFunction(_) | Value::BoundMethod { .. }
+            Value::Function(_)
+                | Value::Closure(_)
+                | Value::NativeFunction(_)
+                | Value::BoundMethod { .. }
         )
     }
 
@@ -114,12 +126,12 @@ impl Value {
             Value::Bool(b) => if *b { "1" } else { "0" }.into(),
             Value::String(s) => s.as_ref().clone(),
             Value::List(items) => {
-                let items = items.borrow();
+                let items = items.r();
                 let parts: Vec<String> = items.iter().map(|v| v.to_display_string()).collect();
                 format!("[{}]", parts.join(", "))
             }
             Value::Map(map) => {
-                let map = map.borrow();
+                let map = map.r();
                 let parts: Vec<String> = map
                     .iter()
                     .filter(|(k, _)| !k.starts_with("__"))
@@ -128,10 +140,12 @@ impl Value {
                 format!("{{{}}}", parts.join(", "))
             }
             Value::Function(f) => format!("<function {}>", f.name),
+            Value::Closure(c) => format!("<function {}>", c.function.name),
             Value::NativeFunction(f) => format!("<native {}>", f.name),
             Value::BoundMethod { func, .. } => match func.as_ref() {
                 Value::NativeFunction(f) => format!("<bound {}>", f.name),
                 Value::Function(f) => format!("<bound {}>", f.name),
+                Value::Closure(c) => format!("<bound {}>", c.function.name),
                 _ => "<bound method>".into(),
             },
         }
@@ -143,10 +157,11 @@ impl Value {
             (Value::Number(a), Value::Number(b)) => a == b,
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::String(a), Value::String(b)) => a == b,
-            (Value::NativeFunction(a), Value::NativeFunction(b)) => Rc::ptr_eq(a, b),
-            (Value::Function(a), Value::Function(b)) => Rc::ptr_eq(a, b),
-            (Value::List(a), Value::List(b)) => Rc::ptr_eq(a, b),
-            (Value::Map(a), Value::Map(b)) => Rc::ptr_eq(a, b),
+            (Value::NativeFunction(a), Value::NativeFunction(b)) => Arc::ptr_eq(a, b),
+            (Value::Function(a), Value::Function(b)) => Arc::ptr_eq(a, b),
+            (Value::Closure(a), Value::Closure(b)) => Arc::ptr_eq(a, b),
+            (Value::List(a), Value::List(b)) => Arc::ptr_eq(a, b),
+            (Value::Map(a), Value::Map(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -218,7 +233,7 @@ impl IntoValue for bool {
 
 impl IntoValue for String {
     fn into_value(self) -> Value {
-        Value::String(Rc::new(self))
+        Value::String(Arc::new(self))
     }
 }
 
@@ -231,5 +246,88 @@ impl IntoValue for () {
 impl IntoValue for Value {
     fn into_value(self) -> Value {
         self
+    }
+}
+
+// ── From traits for easier usage ──────────────────────
+
+impl From<f64> for Value {
+    fn from(value: f64) -> Self {
+        Self::Number(value)
+    }
+}
+
+impl From<f32> for Value {
+    fn from(value: f32) -> Self {
+        Self::Number(value as f64)
+    }
+}
+
+impl From<i32> for Value {
+    fn from(value: i32) -> Self {
+        Self::Number(value as f64)
+    }
+}
+
+impl From<i64> for Value {
+    fn from(value: i64) -> Self {
+        Self::Number(value as f64)
+    }
+}
+
+impl From<usize> for Value {
+    fn from(value: usize) -> Self {
+        Self::Number(value as f64)
+    }
+}
+
+impl From<bool> for Value {
+    fn from(value: bool) -> Self {
+        Self::Bool(value)
+    }
+}
+
+impl From<&str> for Value {
+    fn from(value: &str) -> Self {
+        Self::String(Arc::new(value.to_string()))
+    }
+}
+
+impl From<String> for Value {
+    fn from(value: String) -> Self {
+        Self::String(Arc::new(value))
+    }
+}
+
+impl TryFrom<Value> for f64 {
+    type Error = RuntimeError;
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        value.as_number()
+    }
+}
+
+impl TryFrom<Value> for bool {
+    type Error = RuntimeError;
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::Bool(b) => Ok(b),
+            _ => Err(RuntimeError::TypeError {
+                expected: "bool".into(),
+                got: value.type_name().into(),
+            }),
+        }
+    }
+}
+
+impl TryFrom<Value> for String {
+    type Error = RuntimeError;
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        match value {
+            Value::String(s) => Ok(s.as_ref().clone()),
+            _ => Err(RuntimeError::TypeError {
+                expected: "bool".into(),
+                got: value.type_name().into(),
+            }),
+        }
     }
 }

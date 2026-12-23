@@ -1,4 +1,4 @@
-use std::{cell::RefCell, rc::Rc};
+use std::sync::{Arc, RwLock};
 
 use crate::{RuntimeError, Value};
 
@@ -42,5 +42,5 @@ pub fn range(args: &[Value]) -> Result<Value, RuntimeError> {
     } else {
         items.push(Value::Number(0.0));
     }
-    Ok(Value::List(Rc::new(RefCell::new(items))))
+    Ok(Value::List(Arc::new(RwLock::new(items))))
 }

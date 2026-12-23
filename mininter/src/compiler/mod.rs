@@ -1,17 +1,26 @@
 pub mod chunk;
 pub use chunk::{Chunk, Op};
 
-use crate::error::CompileError;
+use crate::error::{CompileError, ParseError};
 use crate::parser::ast::*;
 use crate::runtime::value::{Function, Value};
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Tracks a local variable during compilation.
 #[derive(Debug, Clone)]
 struct Local {
     name: String,
     depth: usize,
+}
+
+/// Tracks a captured upvalue during compilation.
+#[derive(Debug, Clone)]
+pub(crate) struct CompilerUpvalue {
+    /// Index in the enclosing scope (local slot or upvalue index).
+    pub index: u8,
+    /// true = captured from enclosing function's locals; false = from enclosing function's upvalues.
+    pub is_local: bool,
 }
 
 /// Tracks the start and break-jump patches for a loop.
@@ -24,72 +33,88 @@ struct LoopCtx {
     is_for_loop: bool,
 }
 
-pub struct Compiler {
+/// One level of function compilation (script or function body).
+struct CompileFrame {
     chunk: Chunk,
     locals: Vec<Local>,
     scope_depth: usize,
     loops: Vec<LoopCtx>,
-    /// true for the top-level script, false for function bodies
     is_script: bool,
-    base_path: std::path::PathBuf,
+    upvalues: Vec<CompilerUpvalue>,
+}
+
+pub struct Compiler {
+    /// Stack of compilation frames. The last entry is the current function.
+    frames: Vec<CompileFrame>,
+    base_path: PathBuf,
 }
 
 impl Compiler {
-    // ── Public API ───────────────────────────────────────────────
+    // ── Accessors for the current frame ──────────────────────────
 
-    pub fn compile_script(stmts: &[Stmt]) -> Result<Function, CompileError> {
-        Self::compile_script_with_mod_path(stmts, std::env::current_dir().unwrap_or_default())
+    fn frame(&self) -> &CompileFrame {
+        self.frames.last().expect("no compile frame")
     }
 
-    pub fn compile_script_with_mod_path(
-        stmts: &[Stmt],
+    fn frame_mut(&mut self) -> &mut CompileFrame {
+        self.frames.last_mut().expect("no compile frame")
+    }
+
+    // ── Public API ───────────────────────────────────────────────
+
+    pub fn new(
+        stmts: impl IntoIterator<Item = Result<Stmt, ParseError>>,
+    ) -> Result<Function, CompileError> {
+        Self::new_with_mod_path(stmts, std::env::current_dir().unwrap_or_default())
+    }
+
+    pub fn new_with_mod_path(
+        stmts: impl IntoIterator<Item = Result<Stmt, ParseError>>,
         base_path: PathBuf,
     ) -> Result<Function, CompileError> {
         let mut c = Compiler {
-            chunk: Chunk::new(),
-            locals: vec![Local {
-                name: String::new(),
-                depth: 0,
-            }], // slot 0 sentinel
-            scope_depth: 0,
-            loops: Vec::new(),
-            is_script: true,
+            frames: vec![CompileFrame {
+                chunk: Chunk::new(),
+                locals: vec![Local {
+                    name: String::new(),
+                    depth: 0,
+                }],
+                scope_depth: 0,
+                loops: Vec::new(),
+                is_script: true,
+                upvalues: Vec::new(),
+            }],
             base_path,
         };
         for stmt in stmts {
-            c.compile_stmt(stmt)?;
+            let stmt = stmt.map_err(|e| {
+                CompileError::Custom(format!("parse error (line {}): {}", e.line, e.message))
+            })?;
+            c.compile_stmt(&stmt)?;
         }
         c.emit_op(Op::Null, 0);
         c.emit_op(Op::Return, 0);
+        let frame = c.frames.pop().unwrap();
         Ok(Function {
             name: "<script>".into(),
             arity: 0,
             max_arity: 0,
             defaults: Vec::new(),
-            chunk: c.chunk,
+            chunk: frame.chunk,
+            upvalue_count: 0,
         })
     }
 
-    fn compile_function(
+    /// Compile a function body by pushing/popping a frame on the frame stack.
+    /// Returns the Function and the upvalue descriptors for the Closure instruction.
+    fn compile_function_body(
+        &mut self,
         name: &str,
         params: &[Param],
         body: &[Stmt],
-    ) -> Result<Function, CompileError> {
-        Self::compile_function_with_mod_path(
-            name,
-            params,
-            body,
-            std::env::current_dir().unwrap_or_default(),
-        )
-    }
-
-    fn compile_function_with_mod_path(
-        name: &str,
-        params: &[Param],
-        body: &[Stmt],
-        base_path: PathBuf,
-    ) -> Result<Function, CompileError> {
-        let mut c = Compiler {
+    ) -> Result<(Function, Vec<CompilerUpvalue>), CompileError> {
+        // Push a new frame
+        self.frames.push(CompileFrame {
             chunk: Chunk::new(),
             locals: vec![Local {
                 name: String::new(),
@@ -98,14 +123,15 @@ impl Compiler {
             scope_depth: 0,
             loops: Vec::new(),
             is_script: false,
-            base_path,
-        };
+            upvalues: Vec::new(),
+        });
+
         // Params become locals
-        c.begin_scope();
+        self.begin_scope();
         let mut arity = 0;
         let mut defaults = Vec::new();
         for p in params {
-            c.add_local(&p.name)?;
+            self.add_local(&p.name)?;
             if p.default.is_some() {
                 defaults.push(Self::eval_default(p.default.as_ref().unwrap())?);
             } else {
@@ -113,25 +139,31 @@ impl Compiler {
             }
         }
         for stmt in body {
-            c.compile_stmt(stmt)?;
+            self.compile_stmt(stmt)?;
         }
         // Implicit return null
-        c.emit_op(Op::Null, 0);
-        c.emit_op(Op::Return, 0);
+        self.emit_op(Op::Null, 0);
+        self.emit_op(Op::Return, 0);
 
-        Ok(Function {
-            name: name.to_string(),
-            arity,
-            max_arity: params.len(),
-            defaults,
-            chunk: c.chunk,
-        })
+        let frame = self.frames.pop().unwrap();
+        let upvalue_count = frame.upvalues.len();
+        Ok((
+            Function {
+                name: name.to_string(),
+                arity,
+                max_arity: params.len(),
+                defaults,
+                chunk: frame.chunk,
+                upvalue_count,
+            },
+            frame.upvalues,
+        ))
     }
 
     fn eval_default(expr: &Expr) -> Result<Value, CompileError> {
         match expr {
             Expr::Number(n) => Ok(Value::Number(*n)),
-            Expr::StringLit(s) => Ok(Value::String(Rc::new(s.clone()))),
+            Expr::StringLit(s) => Ok(Value::String(Arc::new(s.clone()))),
             Expr::Bool(b) => Ok(Value::Bool(*b)),
             Expr::Null => Ok(Value::Null),
             _ => Err(CompileError::Custom(
@@ -176,30 +208,37 @@ impl Compiler {
             }
             Stmt::Break => {
                 let loop_ctx = self
+                    .frame()
                     .loops
-                    .last_mut()
+                    .last()
                     .ok_or(CompileError::BreakOutsideLoop)?;
                 // Pop locals down to loop scope
+                let depth = loop_ctx.scope_depth;
                 let pops = self
+                    .frame()
                     .locals
                     .iter()
                     .rev()
-                    .take_while(|l| l.depth > loop_ctx.scope_depth)
+                    .take_while(|l| l.depth > depth)
                     .count();
                 for _ in 0..pops {
                     self.emit_op(Op::Pop, 0);
                 }
                 let jump = self.emit_jump(Op::Jump, 0);
-                // Can't borrow loop_ctx across emit_jump, re-borrow:
-                self.loops.last_mut().unwrap().breaks.push(jump);
+                self.frame_mut().loops.last_mut().unwrap().breaks.push(jump);
             }
             Stmt::Continue => {
-                let loop_ctx = self.loops.last().ok_or(CompileError::ContinueOutsideLoop)?;
+                let loop_ctx = self
+                    .frame()
+                    .loops
+                    .last()
+                    .ok_or(CompileError::ContinueOutsideLoop)?;
                 let start = loop_ctx.start;
                 let depth = loop_ctx.scope_depth;
                 let is_for = loop_ctx.is_for_loop;
                 // Pop locals down to loop scope
                 let pops = self
+                    .frame()
                     .locals
                     .iter()
                     .rev()
@@ -209,11 +248,14 @@ impl Compiler {
                     self.emit_op(Op::Pop, 0);
                 }
                 if is_for {
-                    // For-loops: forward jump to the increment point (patched later)
                     let jump = self.emit_jump(Op::Jump, 0);
-                    self.loops.last_mut().unwrap().continues.push(jump);
+                    self.frame_mut()
+                        .loops
+                        .last_mut()
+                        .unwrap()
+                        .continues
+                        .push(jump);
                 } else {
-                    // While-loops: jump back to condition
                     self.emit_loop(start, 0)?;
                 }
             }
@@ -238,17 +280,16 @@ impl Compiler {
                 };
 
                 // compile mod
-                let tokens = crate::lexer::Lexer::new(&source)
-                    .tokenize()
-                    .map_err(|e| CompileError::Custom(format!("in module '{name}': {e:?}")))?;
-                let stmts = crate::parser::Parser::new(tokens)
-                    .parse()
+                let parser = crate::parser::Parser::new(crate::lexer::Lexer::new(&source))
                     .map_err(|e| CompileError::Custom(format!("in module '{name}': {e:?}")))?;
                 let mod_base = mod_path.parent().unwrap_or(&self.base_path).to_path_buf();
-                let module_fn = Compiler::compile_script_with_mod_path(&stmts, mod_base)?;
+                let module_fn = Compiler::new_with_mod_path(parser, mod_base)?;
 
                 // push compiled function
-                let fn_idx = self.chunk.add_constant(Value::Function(Rc::new(module_fn)));
+                let fn_idx = self
+                    .frame_mut()
+                    .chunk
+                    .add_constant(Value::Function(Arc::new(module_fn)));
                 let name_idx = self.string_constant(name)?;
                 self.emit_op(Op::Module, 0);
                 self.emit_byte(fn_idx as u8, 0);
@@ -270,7 +311,11 @@ impl Compiler {
                     self.emit_op(Op::SetLocal, 0);
                     self.emit_byte(slot as u8, 0);
                     self.emit_op(Op::Pop, 0);
-                } else if self.is_script {
+                } else if let Some(uv) = self.resolve_upvalue(name) {
+                    self.emit_op(Op::SetUpvalue, 0);
+                    self.emit_byte(uv as u8, 0);
+                    self.emit_op(Op::Pop, 0);
+                } else if self.frame().is_script {
                     // Top-level: set global
                     let idx = self.string_constant(name)?;
                     self.emit_op(Op::SetGlobal, 0);
@@ -344,12 +389,13 @@ impl Compiler {
     }
 
     fn compile_while(&mut self, condition: &Expr, body: &[Stmt]) -> Result<(), CompileError> {
-        let loop_start = self.chunk.code.len();
-        self.loops.push(LoopCtx {
+        let loop_start = self.frame().chunk.code.len();
+        let scope_depth = self.frame().scope_depth;
+        self.frame_mut().loops.push(LoopCtx {
             start: loop_start,
             breaks: Vec::new(),
             continues: Vec::new(),
-            scope_depth: self.scope_depth,
+            scope_depth,
             is_for_loop: false,
         });
 
@@ -365,7 +411,7 @@ impl Compiler {
         self.patch_jump(exit_jump)?;
         self.emit_op(Op::Pop, 0);
 
-        let ctx = self.loops.pop().unwrap();
+        let ctx = self.frame_mut().loops.pop().unwrap();
         for b in ctx.breaks {
             self.patch_jump(b)?;
         }
@@ -378,27 +424,22 @@ impl Compiler {
         iterable: &Expr,
         body: &[Stmt],
     ) -> Result<(), CompileError> {
-        // Desugar: for x in iterable  →
-        //   __iter = iterable; __i = 0
-        //   while __i < len(__iter):  x = __iter[__i]; <body>; __i += 1
         self.begin_scope();
 
         // __iter = iterable
         self.compile_expr(iterable)?;
         self.add_local("__iter")?;
-        let iter_slot = self.locals.len() - 1;
+        let iter_slot = self.frame().locals.len() - 1;
 
         // __i = 0
         self.emit_constant(Value::Number(0.0), 0)?;
         self.add_local("__i")?;
-        let i_slot = self.locals.len() - 1;
+        let i_slot = self.frame().locals.len() - 1;
 
-        // continue target: jumps here to increment and re-check
-        let loop_start = self.chunk.code.len();
+        let loop_start = self.frame().chunk.code.len();
 
-        // The loop variable will be in a deeper scope so continue/break can pop it.
-        let outer_depth = self.scope_depth;
-        self.loops.push(LoopCtx {
+        let outer_depth = self.frame().scope_depth;
+        self.frame_mut().loops.push(LoopCtx {
             start: loop_start,
             breaks: Vec::new(),
             continues: Vec::new(),
@@ -440,7 +481,7 @@ impl Compiler {
         self.end_scope();
 
         // Patch continue jumps to here (the increment point)
-        let continues: Vec<usize> = self.loops.last().unwrap().continues.clone();
+        let continues: Vec<usize> = self.frame().loops.last().unwrap().continues.clone();
         for c in continues {
             self.patch_jump(c)?;
         }
@@ -458,7 +499,7 @@ impl Compiler {
         self.patch_jump(exit_jump)?;
         self.emit_op(Op::Pop, 0); // pop condition (false path)
 
-        let ctx = self.loops.pop().unwrap();
+        let ctx = self.frame_mut().loops.pop().unwrap();
         for b in ctx.breaks {
             self.patch_jump(b)?;
         }
@@ -472,7 +513,7 @@ impl Compiler {
     fn compile_expr(&mut self, expr: &Expr) -> Result<(), CompileError> {
         match expr {
             Expr::Number(n) => self.emit_constant(Value::Number(*n), 0)?,
-            Expr::StringLit(s) => self.emit_constant(Value::String(Rc::new(s.clone())), 0)?,
+            Expr::StringLit(s) => self.emit_constant(Value::String(Arc::new(s.clone())), 0)?,
             Expr::Bool(true) => self.emit_op(Op::True, 0),
             Expr::Bool(false) => self.emit_op(Op::False, 0),
             Expr::Null => self.emit_op(Op::Null, 0),
@@ -582,9 +623,6 @@ impl Compiler {
             }
 
             Expr::Slice { object, from, to } => {
-                // TODO: implement slice as a runtime intrinsic call
-                // For now, compile as a method call: object.slice(from, to)
-                // We'll handle this in the VM with a special "slice" operation
                 self.compile_expr(object)?;
                 match from {
                     Some(f) => self.compile_expr(f)?,
@@ -627,8 +665,24 @@ impl Compiler {
             }
 
             Expr::FuncExpr { params, body } => {
-                let func = Self::compile_function("<anon>", params, body)?;
-                self.emit_constant(Value::Function(Rc::new(func)), 0)?;
+                let (func, upvalues) = self.compile_function_body("<anon>", params, body)?;
+                if upvalues.is_empty() {
+                    // No captures — emit as plain function constant
+                    self.emit_constant(Value::Function(Arc::new(func)), 0)?;
+                } else {
+                    // Has captures — emit Closure instruction
+                    let fn_idx = self
+                        .frame_mut()
+                        .chunk
+                        .add_constant(Value::Function(Arc::new(func)));
+                    self.emit_op(Op::Closure, 0);
+                    self.emit_byte(fn_idx as u8, 0);
+                    self.emit_byte(upvalues.len() as u8, 0);
+                    for uv in &upvalues {
+                        self.emit_byte(uv.is_local as u8, 0);
+                        self.emit_byte(uv.index, 0);
+                    }
+                }
             }
         }
         Ok(())
@@ -637,36 +691,41 @@ impl Compiler {
     // ── Scope management ─────────────────────────────────────────
 
     fn begin_scope(&mut self) {
-        self.scope_depth += 1;
+        self.frame_mut().scope_depth += 1;
     }
 
     fn end_scope(&mut self) {
-        while let Some(local) = self.locals.last() {
-            if local.depth < self.scope_depth {
+        let depth = self.frame().scope_depth;
+        while let Some(local) = self.frame().locals.last() {
+            if local.depth < depth {
                 break;
             }
             self.emit_op(Op::Pop, 0);
-            self.locals.pop();
+            self.frame_mut().locals.pop();
         }
-        self.scope_depth -= 1;
+        self.frame_mut().scope_depth -= 1;
     }
 
     fn add_local(&mut self, name: &str) -> Result<(), CompileError> {
-        if self.locals.len() >= 256 {
+        if self.frame().locals.len() >= 256 {
             return Err(CompileError::TooManyLocals);
         }
-        self.locals.push(Local {
+        let depth = self.frame().scope_depth;
+        self.frame_mut().locals.push(Local {
             name: name.to_string(),
-            depth: self.scope_depth,
+            depth,
         });
         Ok(())
     }
 
-    /// Load a variable onto the stack without ResolveCall (used by @).
+    /// Load a variable onto the stack without ResolveCall (used by @ and call targets).
     fn compile_load_var(&mut self, name: &str) -> Result<(), CompileError> {
         if let Some(slot) = self.resolve_local(name) {
             self.emit_op(Op::GetLocal, 0);
             self.emit_byte(slot as u8, 0);
+        } else if let Some(uv) = self.resolve_upvalue(name) {
+            self.emit_op(Op::GetUpvalue, 0);
+            self.emit_byte(uv as u8, 0);
         } else {
             let idx = self.string_constant(name)?;
             self.emit_op(Op::GetGlobal, 0);
@@ -692,21 +751,108 @@ impl Compiler {
     }
 
     fn resolve_local(&self, name: &str) -> Option<usize> {
-        self.locals.iter().rposition(|l| l.name == name)
+        self.frame().locals.iter().rposition(|l| l.name == name)
+    }
+
+    /// Resolve a variable as an upvalue by walking the enclosing frame chain.
+    ///
+    /// This is the Crafting Interpreters approach: if the variable is a local in
+    /// the immediately enclosing function, capture it directly (is_local=true).
+    /// If it's an upvalue in the enclosing function, capture that upvalue (is_local=false).
+    /// For deeper nesting, recursively add upvalues at each intermediate level.
+    fn resolve_upvalue(&mut self, name: &str) -> Option<usize> {
+        let depth = self.frames.len();
+        if depth < 2 {
+            return None; // top-level script, no enclosing scope
+        }
+        // Try to find in the immediately enclosing frame's locals
+        let enclosing_idx = depth - 2;
+        if let Some(slot) = self.frames[enclosing_idx]
+            .locals
+            .iter()
+            .rposition(|l| l.name == name)
+        {
+            return Some(self.add_upvalue_to_current(slot as u8, true));
+        }
+
+        // Try to find in the enclosing frame's upvalues (it may have captured it from further up)
+        // First, recursively resolve in the enclosing frame
+        if depth >= 3 {
+            // Temporarily work with the enclosing frame as "current"
+            // by recursively resolving upward
+            if let Some(uv_in_enclosing) = self.resolve_upvalue_at(enclosing_idx, name) {
+                return Some(self.add_upvalue_to_current(uv_in_enclosing as u8, false));
+            }
+        }
+
+        None
+    }
+
+    /// Resolve an upvalue for the frame at `frame_idx`, walking frames above it.
+    fn resolve_upvalue_at(&mut self, frame_idx: usize, name: &str) -> Option<usize> {
+        if frame_idx == 0 {
+            return None; // top-level script, no enclosing scope
+        }
+        let enclosing_idx = frame_idx - 1;
+
+        // Check if it's a local in the enclosing frame
+        if let Some(slot) = self.frames[enclosing_idx]
+            .locals
+            .iter()
+            .rposition(|l| l.name == name)
+        {
+            return Some(self.add_upvalue_to(frame_idx, slot as u8, true));
+        }
+
+        // Recursively resolve in the frame above
+        if enclosing_idx > 0 {
+            if let Some(uv) = self.resolve_upvalue_at(enclosing_idx, name) {
+                return Some(self.add_upvalue_to(frame_idx, uv as u8, false));
+            }
+        }
+
+        None
+    }
+
+    /// Add an upvalue to the current (topmost) frame.
+    fn add_upvalue_to_current(&mut self, index: u8, is_local: bool) -> usize {
+        let frame = self.frames.last_mut().unwrap();
+        // Dedup: check if we already capture this exact upvalue
+        for (i, uv) in frame.upvalues.iter().enumerate() {
+            if uv.index == index && uv.is_local == is_local {
+                return i;
+            }
+        }
+        let idx = frame.upvalues.len();
+        frame.upvalues.push(CompilerUpvalue { index, is_local });
+        idx
+    }
+
+    /// Add an upvalue to a specific frame by index.
+    fn add_upvalue_to(&mut self, frame_idx: usize, index: u8, is_local: bool) -> usize {
+        let frame = &mut self.frames[frame_idx];
+        for (i, uv) in frame.upvalues.iter().enumerate() {
+            if uv.index == index && uv.is_local == is_local {
+                return i;
+            }
+        }
+        let idx = frame.upvalues.len();
+        frame.upvalues.push(CompilerUpvalue { index, is_local });
+        idx
     }
 
     // ── Bytecode emission helpers ────────────────────────────────
 
     fn emit_op(&mut self, op: Op, line: usize) {
-        self.chunk.write(op as u8, line);
+        self.frame_mut().chunk.write(op as u8, line);
     }
 
     fn emit_byte(&mut self, byte: u8, line: usize) {
-        self.chunk.write(byte, line);
+        self.frame_mut().chunk.write(byte, line);
     }
 
     fn emit_constant(&mut self, value: Value, line: usize) -> Result<(), CompileError> {
-        let idx = self.chunk.add_constant(value);
+        let idx = self.frame_mut().chunk.add_constant(value);
         if idx > 255 {
             return Err(CompileError::TooManyConstants);
         }
@@ -717,7 +863,7 @@ impl Compiler {
 
     fn string_constant(&mut self, s: &str) -> Result<u8, CompileError> {
         // Reuse existing constant if possible
-        for (i, c) in self.chunk.constants.iter().enumerate() {
+        for (i, c) in self.frame().chunk.constants.iter().enumerate() {
             if let Value::String(existing) = c {
                 if existing.as_ref() == s {
                     return Ok(i as u8);
@@ -725,8 +871,9 @@ impl Compiler {
             }
         }
         let idx = self
+            .frame_mut()
             .chunk
-            .add_constant(Value::String(Rc::new(s.to_string())));
+            .add_constant(Value::String(Arc::new(s.to_string())));
         if idx > 255 {
             return Err(CompileError::TooManyConstants);
         }
@@ -737,22 +884,22 @@ impl Compiler {
         self.emit_op(op, line);
         self.emit_byte(0xff, line);
         self.emit_byte(0xff, line);
-        self.chunk.code.len() - 2
+        self.frame().chunk.code.len() - 2
     }
 
     fn patch_jump(&mut self, offset: usize) -> Result<(), CompileError> {
-        let jump = self.chunk.code.len() - offset - 2;
+        let jump = self.frame().chunk.code.len() - offset - 2;
         if jump > u16::MAX as usize {
             return Err(CompileError::JumpTooLarge);
         }
-        self.chunk.code[offset] = ((jump >> 8) & 0xff) as u8;
-        self.chunk.code[offset + 1] = (jump & 0xff) as u8;
+        self.frame_mut().chunk.code[offset] = ((jump >> 8) & 0xff) as u8;
+        self.frame_mut().chunk.code[offset + 1] = (jump & 0xff) as u8;
         Ok(())
     }
 
     fn emit_loop(&mut self, loop_start: usize, line: usize) -> Result<(), CompileError> {
         self.emit_op(Op::Loop, line);
-        let offset = self.chunk.code.len() - loop_start + 2;
+        let offset = self.frame().chunk.code.len() - loop_start + 2;
         if offset > u16::MAX as usize {
             return Err(CompileError::JumpTooLarge);
         }

@@ -1,4 +1,14 @@
 [book]
-title = "Mininter"
 authors = ["Tech0ne"]
 language = "en"
+multilingual = false
+src = "src"
+title = "MiniScript Documentation"
+
+[build]
+build-dir = "book"
+
+[output.html]
+default-theme = "navy"
+preferred-dark-theme = "navy"
+git-repository-url = "https://github.com/Tech0ne/miniscript"

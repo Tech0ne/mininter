@@ -92,7 +92,10 @@ pub fn lookup_keyword(word: &str) -> Option<TokenKind> {
         "while" => Some(TokenKind::While),
         "for" => Some(TokenKind::For),
         "in" => Some(TokenKind::In),
+        #[cfg(not(feature = "modern-syntax"))]
         "function" => Some(TokenKind::Function),
+        #[cfg(feature = "modern-syntax")]
+        "fn" => Some(TokenKind::Function),
         "return" => Some(TokenKind::Return),
         "true" => Some(TokenKind::True),
         "false" => Some(TokenKind::False),

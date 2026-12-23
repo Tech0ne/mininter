@@ -48,7 +48,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "mininter"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mininter-macros",
  "rand",
@@ -56,9 +56,9 @@ dependencies = [
 
 [[package]]
 name = "mininter-macros"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e9628b975db2c6cc78060d471d31cc46c4830756840d8e74035c8735ad066421"
+checksum = "df87fda09c4ba62c67f485ca0afbfcce2cdf13bdd0031ce9b1fec13b1a762a6a"
 dependencies = [
  "proc-macro2",
  "quote",

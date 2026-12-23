@@ -55,6 +55,8 @@ pub struct LexError {
 pub struct ParseError {
     pub line: usize,
     pub message: String,
+    /// If this parse error was caused by an underlying lex error from the token stream.
+    pub lex_error: Option<LexError>,
 }
 
 #[derive(Debug, Clone)]

@@ -1,6 +1,6 @@
 use std::{
     io::{self, Write},
-    rc::Rc,
+    sync::Arc,
 };
 
 use crate::{RuntimeError, Value};
@@ -18,7 +18,7 @@ pub fn input(args: &[Value]) -> Result<Value, RuntimeError> {
         .read_line(&mut line)
         .map_err(|e| RuntimeError::System(format!("failed to read line from stdin: {e}")))?;
 
-    Ok(Value::String(Rc::new(
+    Ok(Value::String(Arc::new(
         line.trim_end_matches('\n').to_string(),
     )))
 }

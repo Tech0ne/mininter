@@ -10,10 +10,10 @@
 //!     print "hello".myMethod   // "HELLO!"
 
 use crate::error::RuntimeError;
+use crate::runtime::RwLockExt;
 use crate::runtime::value::{NativeFunction, Value};
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::{Arc, RwLock};
 
 // ── Prototype map construction ─────────────────────────────────
 
@@ -26,9 +26,9 @@ fn register(
 ) {
     map.insert(
         name.to_string(),
-        Value::NativeFunction(Rc::new(NativeFunction {
+        Value::NativeFunction(Arc::new(NativeFunction {
             name: name.to_string(),
-            func: Rc::new(move |args| func(args)),
+            func: Arc::new(move |args| func(args)),
             max_args: max_args + 1,
         })),
     );
@@ -101,7 +101,7 @@ pub fn isa_chain_lookup(map: &HashMap<String, Value>, field: &str) -> Option<Val
         return Some(val.clone());
     }
     if let Some(Value::Map(parent)) = map.get("__isa") {
-        return isa_chain_lookup(&parent.borrow(), field);
+        return isa_chain_lookup(&parent.r(), field);
     }
     None
 }
@@ -109,7 +109,7 @@ pub fn isa_chain_lookup(map: &HashMap<String, Value>, field: &str) -> Option<Val
 /// Walk __isa chain but skip the map itself (only parents).
 pub fn isa_chain_lookup_skip_self(map: &HashMap<String, Value>, field: &str) -> Option<Value> {
     if let Some(Value::Map(parent)) = map.get("__isa") {
-        return isa_chain_lookup(&parent.borrow(), field);
+        return isa_chain_lookup(&parent.r(), field);
     }
     None
 }
@@ -125,17 +125,17 @@ fn string_len(args: &[Value]) -> Result<Value, RuntimeError> {
 
 fn string_upper(args: &[Value]) -> Result<Value, RuntimeError> {
     let s = args[0].as_string()?;
-    Ok(Value::String(Rc::new(s.to_uppercase())))
+    Ok(Value::String(Arc::new(s.to_uppercase())))
 }
 
 fn string_lower(args: &[Value]) -> Result<Value, RuntimeError> {
     let s = args[0].as_string()?;
-    Ok(Value::String(Rc::new(s.to_lowercase())))
+    Ok(Value::String(Arc::new(s.to_lowercase())))
 }
 
 fn string_trim(args: &[Value]) -> Result<Value, RuntimeError> {
     let s = args[0].as_string()?;
-    Ok(Value::String(Rc::new(s.trim().to_string())))
+    Ok(Value::String(Arc::new(s.trim().to_string())))
 }
 
 fn string_val(args: &[Value]) -> Result<Value, RuntimeError> {
@@ -167,16 +167,16 @@ fn string_indexes(args: &[Value]) -> Result<Value, RuntimeError> {
     let s = args[0].as_string()?;
     let len = s.chars().count();
     let idxs: Vec<Value> = (0..len).map(|i| Value::Number(i as f64)).collect();
-    Ok(Value::List(Rc::new(RefCell::new(idxs))))
+    Ok(Value::List(Arc::new(RwLock::new(idxs))))
 }
 
 fn string_values(args: &[Value]) -> Result<Value, RuntimeError> {
     let s = args[0].as_string()?;
     let chars: Vec<Value> = s
         .chars()
-        .map(|c| Value::String(Rc::new(c.to_string())))
+        .map(|c| Value::String(Arc::new(c.to_string())))
         .collect();
-    Ok(Value::List(Rc::new(RefCell::new(chars))))
+    Ok(Value::List(Arc::new(RwLock::new(chars))))
 }
 
 fn string_index_of(args: &[Value]) -> Result<Value, RuntimeError> {
@@ -217,7 +217,7 @@ fn string_insert(args: &[Value]) -> Result<Value, RuntimeError> {
         .as_string()?;
     let mut result = s.to_string();
     result.insert_str(idx.min(result.len()), sub);
-    Ok(Value::String(Rc::new(result)))
+    Ok(Value::String(Arc::new(result)))
 }
 
 fn string_remove(args: &[Value]) -> Result<Value, RuntimeError> {
@@ -229,7 +229,7 @@ fn string_remove(args: &[Value]) -> Result<Value, RuntimeError> {
             got: 1,
         })?
         .as_string()?;
-    Ok(Value::String(Rc::new(s.replacen(sub, "", 1))))
+    Ok(Value::String(Arc::new(s.replacen(sub, "", 1))))
 }
 
 fn string_replace(args: &[Value]) -> Result<Value, RuntimeError> {
@@ -266,7 +266,7 @@ fn string_replace(args: &[Value]) -> Result<Value, RuntimeError> {
         }
         None => s.replace(old, new),
     };
-    Ok(Value::String(Rc::new(result)))
+    Ok(Value::String(Arc::new(result)))
 }
 
 fn string_split(args: &[Value]) -> Result<Value, RuntimeError> {
@@ -283,14 +283,14 @@ fn string_split(args: &[Value]) -> Result<Value, RuntimeError> {
     let parts: Vec<Value> = match max_count {
         Some(n) => s
             .splitn(n + 1, delim)
-            .map(|p| Value::String(Rc::new(p.to_string())))
+            .map(|p| Value::String(Arc::new(p.to_string())))
             .collect(),
         None => s
             .split(delim)
-            .map(|p| Value::String(Rc::new(p.to_string())))
+            .map(|p| Value::String(Arc::new(p.to_string())))
             .collect(),
     };
-    Ok(Value::List(Rc::new(RefCell::new(parts))))
+    Ok(Value::List(Arc::new(RwLock::new(parts))))
 }
 
 fn string_slice(args: &[Value]) -> Result<Value, RuntimeError> {
@@ -320,9 +320,9 @@ fn string_slice(args: &[Value]) -> Result<Value, RuntimeError> {
         _ => len as usize,
     };
     if from >= to {
-        Ok(Value::String(Rc::new(String::new())))
+        Ok(Value::String(Arc::new(String::new())))
     } else {
-        Ok(Value::String(Rc::new(chars[from..to].iter().collect())))
+        Ok(Value::String(Arc::new(chars[from..to].iter().collect())))
     }
 }
 
@@ -330,7 +330,7 @@ fn string_slice(args: &[Value]) -> Result<Value, RuntimeError> {
 //  LIST METHODS — args[0] = self (the list)
 // ═══════════════════════════════════════════════════════════════
 
-fn as_list(args: &[Value]) -> Result<Rc<RefCell<Vec<Value>>>, RuntimeError> {
+fn as_list(args: &[Value]) -> Result<Arc<RwLock<Vec<Value>>>, RuntimeError> {
     match &args[0] {
         Value::List(items) => Ok(items.clone()),
         other => Err(RuntimeError::TypeError {
@@ -341,16 +341,12 @@ fn as_list(args: &[Value]) -> Result<Rc<RefCell<Vec<Value>>>, RuntimeError> {
 }
 
 fn list_len(args: &[Value]) -> Result<Value, RuntimeError> {
-    Ok(Value::Number(as_list(args)?.borrow().len() as f64))
+    Ok(Value::Number(as_list(args)?.r().len() as f64))
 }
 
 fn list_sum(args: &[Value]) -> Result<Value, RuntimeError> {
     let items = as_list(args)?;
-    let total: f64 = items
-        .borrow()
-        .iter()
-        .map(|v| v.as_number().unwrap_or(0.0))
-        .sum();
+    let total: f64 = items.r().iter().map(|v| v.as_number().unwrap_or(0.0)).sum();
     Ok(Value::Number(total))
 }
 
@@ -363,22 +359,20 @@ fn list_has_index(args: &[Value]) -> Result<Value, RuntimeError> {
             got: 1,
         })?
         .as_number()? as i64;
-    Ok(Value::Bool(
-        idx >= 0 && (idx as usize) < items.borrow().len(),
-    ))
+    Ok(Value::Bool(idx >= 0 && (idx as usize) < items.r().len()))
 }
 
 fn list_indexes(args: &[Value]) -> Result<Value, RuntimeError> {
     let items = as_list(args)?;
-    let len = items.borrow().len();
+    let len = items.r().len();
     let idxs: Vec<Value> = (0..len).map(|i| Value::Number(i as f64)).collect();
-    Ok(Value::List(Rc::new(RefCell::new(idxs))))
+    Ok(Value::List(Arc::new(RwLock::new(idxs))))
 }
 
 fn list_values(args: &[Value]) -> Result<Value, RuntimeError> {
     let items = as_list(args)?;
-    let cloned = items.borrow().clone();
-    Ok(Value::List(Rc::new(RefCell::new(cloned))))
+    let cloned = items.r().clone();
+    Ok(Value::List(Arc::new(RwLock::new(cloned))))
 }
 
 fn list_index_of(args: &[Value]) -> Result<Value, RuntimeError> {
@@ -392,7 +386,7 @@ fn list_index_of(args: &[Value]) -> Result<Value, RuntimeError> {
         .and_then(|v| v.as_number().ok())
         .map(|n| n as usize)
         .unwrap_or(0);
-    let v = items.borrow();
+    let v = items.r();
     for (i, item) in v.iter().enumerate().skip(after) {
         if item.equals(needle) {
             return Ok(Value::Number(i as f64));
@@ -417,7 +411,7 @@ fn list_insert(args: &[Value]) -> Result<Value, RuntimeError> {
             got: 2,
         })?
         .clone();
-    let mut v = items.borrow_mut();
+    let mut v = items.w();
     let idx = idx.min(v.len());
     v.insert(idx, val);
     Ok(Value::Null)
@@ -430,20 +424,20 @@ fn list_join(args: &[Value]) -> Result<Value, RuntimeError> {
         .map(|v| v.as_string())
         .transpose()?
         .unwrap_or(" ");
-    let v = items.borrow();
+    let v = items.r();
     let result: Vec<String> = v.iter().map(|item| item.to_display_string()).collect();
-    Ok(Value::String(Rc::new(result.join(sep))))
+    Ok(Value::String(Arc::new(result.join(sep))))
 }
 
 fn list_pop(args: &[Value]) -> Result<Value, RuntimeError> {
     let items = as_list(args)?;
-    let val = items.borrow_mut().pop().unwrap_or(Value::Null);
+    let val = items.w().pop().unwrap_or(Value::Null);
     Ok(val)
 }
 
 fn list_pull(args: &[Value]) -> Result<Value, RuntimeError> {
     let items = as_list(args)?;
-    let mut v = items.borrow_mut();
+    let mut v = items.w();
     if v.is_empty() {
         Ok(Value::Null)
     } else {
@@ -460,7 +454,7 @@ fn list_push(args: &[Value]) -> Result<Value, RuntimeError> {
             got: 1,
         })?
         .clone();
-    items.borrow_mut().push(val);
+    items.w().push(val);
     Ok(Value::Null)
 }
 
@@ -473,7 +467,7 @@ fn list_remove(args: &[Value]) -> Result<Value, RuntimeError> {
             got: 1,
         })?
         .as_number()? as usize;
-    let mut v = items.borrow_mut();
+    let mut v = items.w();
     if idx < v.len() {
         v.remove(idx);
     }
@@ -494,7 +488,7 @@ fn list_replace(args: &[Value]) -> Result<Value, RuntimeError> {
         .get(3)
         .and_then(|v| v.as_number().ok())
         .map(|n| n as usize);
-    let mut v = items.borrow_mut();
+    let mut v = items.w();
     let mut count = 0;
     for item in v.iter_mut() {
         if item.equals(old) {
@@ -516,7 +510,7 @@ fn list_shuffle(args: &[Value]) -> Result<Value, RuntimeError> {
 
     let items = as_list(args)?;
     let mut rng = rand::rng();
-    items.borrow_mut().shuffle(&mut rng);
+    items.w().shuffle(&mut rng);
 
     Ok(Value::Null)
 }
@@ -525,7 +519,7 @@ fn list_sort(args: &[Value]) -> Result<Value, RuntimeError> {
     let items = as_list(args)?;
     // args[1] = key (unused for now), args[2] = ascending (default true)
     let ascending = args.get(2).map(|v| v.is_truthy()).unwrap_or(true);
-    items.borrow_mut().sort_by(|a, b| {
+    items.w().sort_by(|a, b| {
         let na = a.as_number().unwrap_or(f64::NAN);
         let nb = b.as_number().unwrap_or(f64::NAN);
         let ord = na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal);
@@ -536,7 +530,7 @@ fn list_sort(args: &[Value]) -> Result<Value, RuntimeError> {
 
 fn list_slice(args: &[Value]) -> Result<Value, RuntimeError> {
     let items = as_list(args)?;
-    let v = items.borrow();
+    let v = items.r();
     let len = v.len() as i64;
     let from = match args.get(1) {
         Some(Value::Number(n)) => {
@@ -561,9 +555,9 @@ fn list_slice(args: &[Value]) -> Result<Value, RuntimeError> {
         _ => len as usize,
     };
     if from >= to {
-        Ok(Value::List(Rc::new(RefCell::new(Vec::new()))))
+        Ok(Value::List(Arc::new(RwLock::new(Vec::new()))))
     } else {
-        Ok(Value::List(Rc::new(RefCell::new(v[from..to].to_vec()))))
+        Ok(Value::List(Arc::new(RwLock::new(v[from..to].to_vec()))))
     }
 }
 
@@ -571,7 +565,7 @@ fn list_slice(args: &[Value]) -> Result<Value, RuntimeError> {
 //  MAP METHODS — args[0] = self (the map)
 // ═══════════════════════════════════════════════════════════════
 
-fn as_map(args: &[Value]) -> Result<Rc<RefCell<HashMap<String, Value>>>, RuntimeError> {
+fn as_map(args: &[Value]) -> Result<Arc<RwLock<HashMap<String, Value>>>, RuntimeError> {
     match &args[0] {
         Value::Map(m) => Ok(m.clone()),
         other => Err(RuntimeError::TypeError {
@@ -582,7 +576,7 @@ fn as_map(args: &[Value]) -> Result<Rc<RefCell<HashMap<String, Value>>>, Runtime
 }
 
 fn map_len(args: &[Value]) -> Result<Value, RuntimeError> {
-    Ok(Value::Number(as_map(args)?.borrow().len() as f64))
+    Ok(Value::Number(as_map(args)?.r().len() as f64))
 }
 
 fn map_has_index(args: &[Value]) -> Result<Value, RuntimeError> {
@@ -594,24 +588,24 @@ fn map_has_index(args: &[Value]) -> Result<Value, RuntimeError> {
             got: 1,
         })?
         .to_display_string();
-    let has = m.borrow().contains_key(&key);
+    let has = m.r().contains_key(&key);
     Ok(Value::Bool(has))
 }
 
 fn map_indexes(args: &[Value]) -> Result<Value, RuntimeError> {
     let m = as_map(args)?;
     let keys: Vec<Value> = m
-        .borrow()
+        .r()
         .keys()
-        .map(|k| Value::String(Rc::new(k.clone())))
+        .map(|k| Value::String(Arc::new(k.clone())))
         .collect();
-    Ok(Value::List(Rc::new(RefCell::new(keys))))
+    Ok(Value::List(Arc::new(RwLock::new(keys))))
 }
 
 fn map_values(args: &[Value]) -> Result<Value, RuntimeError> {
     let m = as_map(args)?;
-    let vals: Vec<Value> = m.borrow().values().cloned().collect();
-    Ok(Value::List(Rc::new(RefCell::new(vals))))
+    let vals: Vec<Value> = m.r().values().cloned().collect();
+    Ok(Value::List(Arc::new(RwLock::new(vals))))
 }
 
 fn map_index_of(args: &[Value]) -> Result<Value, RuntimeError> {
@@ -620,10 +614,10 @@ fn map_index_of(args: &[Value]) -> Result<Value, RuntimeError> {
         expected: 2,
         got: 1,
     })?;
-    let borrowed = m.borrow();
+    let borrowed = m.r();
     for (k, v) in borrowed.iter() {
         if v.equals(needle) {
-            return Ok(Value::String(Rc::new(k.clone())));
+            return Ok(Value::String(Arc::new(k.clone())));
         }
     }
     Ok(Value::Null)
@@ -631,12 +625,12 @@ fn map_index_of(args: &[Value]) -> Result<Value, RuntimeError> {
 
 fn map_pop(args: &[Value]) -> Result<Value, RuntimeError> {
     let m = as_map(args)?;
-    let mut borrowed = m.borrow_mut();
+    let mut borrowed = m.w();
     let key = borrowed.keys().next().cloned();
     match key {
         Some(k) => {
             borrowed.remove(&k);
-            Ok(Value::String(Rc::new(k)))
+            Ok(Value::String(Arc::new(k)))
         }
         None => Ok(Value::Null),
     }
@@ -651,7 +645,7 @@ fn map_push(args: &[Value]) -> Result<Value, RuntimeError> {
             got: 1,
         })?
         .to_display_string();
-    m.borrow_mut().insert(key, Value::Number(1.0));
+    m.w().insert(key, Value::Number(1.0));
     Ok(Value::Null)
 }
 
@@ -664,7 +658,7 @@ fn map_remove(args: &[Value]) -> Result<Value, RuntimeError> {
             got: 1,
         })?
         .to_display_string();
-    let removed = m.borrow_mut().remove(&key);
+    let removed = m.w().remove(&key);
     Ok(removed.unwrap_or(Value::Null))
 }
 
@@ -682,7 +676,7 @@ fn map_replace(args: &[Value]) -> Result<Value, RuntimeError> {
         .get(3)
         .and_then(|v| v.as_number().ok())
         .map(|n| n as usize);
-    let mut borrowed = m.borrow_mut();
+    let mut borrowed = m.w();
     let mut count = 0;
     for v in borrowed.values_mut() {
         if v.equals(old) {
@@ -703,15 +697,10 @@ fn map_shuffle(args: &[Value]) -> Result<Value, RuntimeError> {
     use rand::seq::SliceRandom;
 
     let m = as_map(args)?;
-    let mut map = m.borrow_mut();
+    let mut map = m.w();
 
-    let keys: Vec<_> = map.keys().cloned().collect();
-
-    let mut values: Vec<_> = map
-        .values_mut()
-        .map(|v| std::mem::replace(v, unsafe { std::mem::zeroed() }))
-        .collect();
-
+    let keys: Vec<String> = map.keys().cloned().collect();
+    let mut values: Vec<Value> = keys.iter().map(|k| map[k].clone()).collect();
     values.shuffle(&mut rand::rng());
 
     for (key, value) in keys.into_iter().zip(values) {
@@ -723,10 +712,6 @@ fn map_shuffle(args: &[Value]) -> Result<Value, RuntimeError> {
 
 fn map_sum(args: &[Value]) -> Result<Value, RuntimeError> {
     let m = as_map(args)?;
-    let total: f64 = m
-        .borrow()
-        .values()
-        .map(|v| v.as_number().unwrap_or(0.0))
-        .sum();
+    let total: f64 = m.r().values().map(|v| v.as_number().unwrap_or(0.0)).sum();
     Ok(Value::Number(total))
 }

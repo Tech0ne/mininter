@@ -1,8 +1,9 @@
-use std::{cell::RefCell, rc::Rc};
+use std::sync::{Arc, RwLock};
 
+use crate::runtime::RwLockExt;
 use crate::{RuntimeError, Value};
 
-fn slice_string(string: &Rc<String>, start: Option<isize>, end: Option<isize>) -> Value {
+fn slice_string(string: &Arc<String>, start: Option<isize>, end: Option<isize>) -> Value {
     let len = string.len() as isize;
 
     let normalize = |index: Option<isize>, default: isize| -> usize {
@@ -20,9 +21,9 @@ fn slice_string(string: &Rc<String>, start: Option<isize>, end: Option<isize>) -
     let end = normalize(end, len);
 
     if start >= end {
-        Value::String(Rc::new(String::new()))
+        Value::String(Arc::new(String::new()))
     } else {
-        Value::String(Rc::new(
+        Value::String(Arc::new(
             string.chars().collect::<Vec<_>>()[start..end]
                 .iter()
                 .collect(),
@@ -30,8 +31,8 @@ fn slice_string(string: &Rc<String>, start: Option<isize>, end: Option<isize>) -
     }
 }
 
-fn slice_list(list: &Rc<RefCell<Vec<Value>>>, start: Option<isize>, end: Option<isize>) -> Value {
-    let len = list.take().len() as isize;
+fn slice_list(list: &Arc<RwLock<Vec<Value>>>, start: Option<isize>, end: Option<isize>) -> Value {
+    let len = list.r().len() as isize;
 
     let normalize = |index: Option<isize>, default: isize| -> usize {
         let i = index.unwrap_or(default);
@@ -48,9 +49,9 @@ fn slice_list(list: &Rc<RefCell<Vec<Value>>>, start: Option<isize>, end: Option<
     let end = normalize(end, len);
 
     if start >= end {
-        Value::List(Rc::new(RefCell::new(vec![])))
+        Value::List(Arc::new(RwLock::new(vec![])))
     } else {
-        Value::List(Rc::new(RefCell::new(list.borrow()[start..end].to_vec())))
+        Value::List(Arc::new(RwLock::new(list.r()[start..end].to_vec())))
     }
 }
 

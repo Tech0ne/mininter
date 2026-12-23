@@ -13,7 +13,8 @@ pub fn round(args: &[Value]) -> Result<Value, RuntimeError> {
         .next()
         .map(|n| n.as_number())
         .map(|e| e.unwrap_or(0.0))
-        .unwrap_or(0.0).floor() as i32;
+        .unwrap_or(0.0)
+        .floor() as i32;
 
     let dec = 10.0f64.powi(d);
 

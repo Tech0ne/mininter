@@ -3,6 +3,7 @@ mod binary;
 mod io;
 mod math;
 
+use crate::runtime::RwLockExt;
 use crate::runtime::vm::Vm;
 
 pub fn register_stdlib(vm: &mut Vm) {
@@ -26,11 +27,12 @@ pub fn register_stdlib(vm: &mut Vm) {
     vm.register_native(
         "rnd",
         move |args| {
-            let rng = rng.borrow_mut();
+            let rng = rng.w();
             io::rnd::rnd(args, rng)
         },
         1,
     );
+    vm.register_native("typeof", io::typeof_fn::typeof_fn, 1);
 
     vm.register_native("abs", math::abs::abs, 1);
     vm.register_native("ceil", math::ceil::ceil, 1);
